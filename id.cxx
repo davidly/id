@@ -23,6 +23,7 @@
 #include <algorithm>
 
 #include "djl_strm.hxx"
+#include "provenance.hxx"
 
 using namespace std;
 
@@ -7497,11 +7498,69 @@ void PrintXMPHistorySoftwareAgents( const char * data, size_t length )
         prf( "  History note: Topaz is recorded in edit history; this does not establish that its generative-AI features were used\n" );
 }
 
-#ifdef IMGENAI_ONLY
+// Keep the metadata-only result independent of the optional signature check.
+struct AIClassification
+{
+    bool generated = false, edited = false, ingredient = false;
+    bool capture = false, enhanced = false;
+    bool adobePreference = false;
+};
+AIClassification g_ai;
+
+void NoteSourceType( const wstring & code )
+{
+    g_ai.generated |= code == L"trainedAlgorithmicMedia";
+    g_ai.edited |= code == L"compositeWithTrainedAlgorithmicMedia";
+    g_ai.capture |= code == L"digitalCapture";
+    g_ai.enhanced |= code == L"algorithmicallyEnhanced";
+}
+
+// Desktop product versions with Adobe's December 2026 preference. This says
+// nothing about the setting used during an edit or at export.
+bool SupportsAdobePreference( const string & value )
+{
+    if ( ContainsBytes( (const BYTE *)value.data(), value.size(), "mobile", true ) ||
+         ContainsBytes( (const BYTE *)value.data(), value.size(), "iOS", true ) ||
+         ContainsBytes( (const BYTE *)value.data(), value.size(), "Android", true ) ) return false;
+    const char * p = value.c_str();
+    while ( *p == ' ' ) ++p;
+    struct Product { const char * name; long major; };
+    for ( const auto & product : { Product{ "Adobe Photoshop Lightroom Classic ", 16 },
+                                  Product{ "Adobe Lightroom Classic ", 16 }, Product{ "Lightroom Classic ", 16 },
+                                  Product{ "Adobe Lightroom ", 10 }, Product{ "Adobe Photoshop ", 28 } } )
+    {
+        const size_t len = strlen( product.name );
+        if ( _strnicmp( p, product.name, len ) ) continue;
+        const char * start = p + len;
+        if ( !isdigit( (unsigned char)*start ) ) continue;
+        char * end = nullptr;
+        long major = strtol( start, &end, 10 );
+        if ( major > product.major && major < 100 ) return true;
+        if ( major == product.major && *end == '.' && isdigit( (unsigned char)end[1] ) &&
+             strtol( end + 1, nullptr, 10 ) >= 1 ) return true;
+    }
+    return false;
+}
+
+const char * AdobePreferenceNote =
+    "This Adobe version supports disabling generative AI. Preference state: unknown.";
+
+void NoteAdobePreference( bool available )
+{
+    if ( available && !g_ai.adobePreference )
+    {
+        g_ai.adobePreference = true;
+#ifndef IMGENAI_ONLY
+        prf( "  %s\n", AdobePreferenceNote );
+#endif
+    }
+}
+
 struct ImgenaiXmpEvidence
 {
     vector<wstring> sourceTypes;
     vector<wstring> declarations;
+    bool adobePreference = false;
     vector<wstring> remoteManifests;  // dcterms:provenance URLs of remote C2PA manifests
     vector<wstring> unparsedMentions; // AI terms found by text search in XMP that could not be fully parsed
     vector<string> extendedXmpGuids;
@@ -7561,13 +7620,13 @@ ImgenaiXmpEvidence ReadImgenaiXmp( const char * data, size_t length )
         if ( first == wstring::npos )
             return;
         value = value.substr( first, value.find_last_not_of( L" \t\r\n" ) - first + 1 );
+        replace_if( value.begin(), value.end(), []( WCHAR c ) { return c < 0x20; }, L' ' );
         if ( field == 1 )
         {
-            replace_if( value.begin(), value.end(), []( WCHAR c ) { return c < 0x20; }, L' ' );
             evidence.sourceTypes.push_back( value );
         }
         else if ( field == 2 )
-            evidence.declarations.push_back( L"IPTC AI System Used" );
+            evidence.declarations.push_back( L"IPTC AI System Used: " + value );
         else if ( field == 3 )
             evidence.declarations.push_back( L"IPTC AI Prompt Information" );
         // Google Photos credits: "Made with Google AI" for generated images and
@@ -7575,13 +7634,12 @@ ImgenaiXmpEvidence ReadImgenaiXmp( const char * data, size_t length )
         else if ( field == 4 && ( value == L"Made with Google AI" || value == L"Edited with Google AI" ) )
             evidence.declarations.push_back( value );
         else if ( field == 5 )
-            evidence.declarations.push_back( L"IPTC AI System Version Used" );
+            evidence.declarations.push_back( L"IPTC AI System Version Used: " + value );
         else if ( field == 6 )
             evidence.declarations.push_back( L"IPTC AI Prompt Writer Name" );
         else if ( field == 7 && ( 0 == _wcsnicmp( value.c_str(), L"http://", 7 ) ||
                                     0 == _wcsnicmp( value.c_str(), L"https://", 8 ) ) )
         {
-            replace_if( value.begin(), value.end(), []( WCHAR c ) { return c < 0x20; }, L' ' );
             evidence.remoteManifests.push_back( value );
         }
         else if ( field == 10 && value.size() == 32 &&
@@ -7604,6 +7662,7 @@ ImgenaiXmpEvidence ReadImgenaiXmp( const char * data, size_t length )
                 WideCharToMultiByte( CP_UTF8, 0, value.c_str(), (int) value.size(), &utf8[ 0 ], bytes, NULL, NULL );
             if ( field == 8 )
             {
+                evidence.adobePreference |= SupportsAdobePreference( utf8 );
                 if ( const char * generator = FindGeneratorName( (const BYTE *) utf8.data(), utf8.size() ) )
                     evidence.softwareGenerators.push_back( generator );
             }
@@ -7676,7 +7735,7 @@ ImgenaiXmpEvidence ReadImgenaiXmp( const char * data, size_t length )
 
 // Accepts the IPTC NewsCodes URI with http or https and an optional trailing slash, or the
 // bare code. Codes are case-sensitive in the vocabulary, so they are compared exactly.
-bool IsGenerativeSourceType( const wstring & value )
+wstring SourceCode( const wstring & value )
 {
     wstring code = value;
     while ( !code.empty() && L'/' == code.back() )
@@ -7687,17 +7746,29 @@ bool IsGenerativeSourceType( const wstring & value )
         wstring prefix = code.substr( 0, slash + 1 );
         if ( 0 != _wcsicmp( prefix.c_str(), L"http://cv.iptc.org/newscodes/digitalsourcetype/" ) &&
              0 != _wcsicmp( prefix.c_str(), L"https://cv.iptc.org/newscodes/digitalsourcetype/" ) )
-            return false;
+            return {};
         code = code.substr( slash + 1 );
     }
+    return code;
+}
+
+bool IsGenerativeSourceType( const wstring & value )
+{
+    const auto code = SourceCode( value );
     return code == L"trainedAlgorithmicMedia" || code == L"compositeWithTrainedAlgorithmicMedia";
 }
-#endif
 
 void PrintDigitalSourceType( const char * data, size_t length )
 {
-#ifdef IMGENAI_ONLY
     ImgenaiXmpEvidence evidence = ReadImgenaiXmp( data, length );
+    NoteAdobePreference( evidence.adobePreference );
+#ifdef IMGENAI_ONLY
+    for ( const auto & type : evidence.sourceTypes ) NoteSourceType( SourceCode( type ) );
+    for ( const auto & value : evidence.declarations )
+    {
+        g_ai.generated |= value == L"Made with Google AI";
+        g_ai.edited |= value == L"Edited with Google AI";
+    }
     g_imgenaiSourceTypes.insert( g_imgenaiSourceTypes.end(), evidence.sourceTypes.begin(), evidence.sourceTypes.end() );
     g_imgenaiDeclarations.insert( g_imgenaiDeclarations.end(), evidence.declarations.begin(), evidence.declarations.end() );
     for ( const wstring & url : evidence.remoteManifests )
@@ -7707,106 +7778,21 @@ void PrintDigitalSourceType( const char * data, size_t length )
         if ( find( g_imgenaiUnparsedXmp.begin(), g_imgenaiUnparsedXmp.end(), term ) == g_imgenaiUnparsedXmp.end() )
             g_imgenaiUnparsedXmp.push_back( term );
 #else
-    string xmp( data, length );
-    const char * names[] = { "DigitalSourceType", "digitalSourceType" };
-    vector<string> values;
-
-    for ( const char * name : names )
+    for ( const auto & field : evidence.declarations )
+        if ( field.find( L"IPTC AI System" ) == 0 ) wprf( L"  %.1024ls\n", field.c_str() );
+    for ( const auto & value : evidence.sourceTypes )
     {
-        size_t searchOffset = 0;
-        while ( searchOffset < xmp.size() )
-        {
-            size_t nameOffset = xmp.find( name, searchOffset );
-            if ( string::npos == nameOffset )
-                break;
-            searchOffset = nameOffset + strlen( name );
-
-            size_t tagStart = xmp.rfind( '<', nameOffset );
-            size_t tagEnd = xmp.find( '>', nameOffset );
-            if ( string::npos == tagStart || string::npos == tagEnd )
-                continue;
-            if ( tagStart + 1 < xmp.size() &&
-                 ( '/' == xmp[ tagStart + 1 ] || '!' == xmp[ tagStart + 1 ] || '?' == xmp[ tagStart + 1 ] ) )
-                continue; // closing tag, comment, or processing instruction
-
-            size_t valueStart = string::npos;
-            size_t valueEnd = string::npos;
-            size_t attributeOffset = xmp.find( "rdf:resource", nameOffset );
-            if ( attributeOffset != string::npos && attributeOffset < tagEnd )
-            {
-                size_t equals = xmp.find( '=', attributeOffset + 12 );
-                if ( equals != string::npos && equals < tagEnd )
-                {
-                    size_t quote = xmp.find_first_of( "\"'", equals + 1 );
-                    if ( quote != string::npos && quote < tagEnd )
-                    {
-                        valueStart = quote + 1;
-                        valueEnd = xmp.find( xmp[ quote ], valueStart );
-                        if ( valueEnd > tagEnd )
-                            valueEnd = string::npos;
-                    }
-                }
-            }
-
-            if ( string::npos == valueStart )
-            {
-                size_t afterName = nameOffset + strlen( name );
-                while ( afterName < tagEnd && isspace( (unsigned char) xmp[ afterName ] ) )
-                    afterName++;
-
-                if ( afterName < tagEnd && '=' == xmp[ afterName ] )
-                {
-                    size_t quote = xmp.find_first_of( "\"'", afterName + 1 );
-                    if ( quote != string::npos && quote < tagEnd )
-                    {
-                        valueStart = quote + 1;
-                        valueEnd = xmp.find( xmp[ quote ], valueStart );
-                        if ( valueEnd > tagEnd )
-                            valueEnd = string::npos;
-                    }
-                }
-                else
-                {
-                    size_t contentStart = tagEnd + 1;
-                    size_t listItem = xmp.find( "<rdf:li", contentStart );
-                    if ( listItem != string::npos && listItem < xmp.find( "</", contentStart ) )
-                    {
-                        size_t listEnd = xmp.find( '>', listItem );
-                        if ( listEnd != string::npos )
-                            contentStart = listEnd + 1;
-                    }
-                    valueStart = contentStart;
-                    valueEnd = xmp.find( '<', valueStart );
-                }
-            }
-
-            if ( string::npos == valueStart || string::npos == valueEnd || valueEnd <= valueStart )
-                continue;
-
-            string value = xmp.substr( valueStart, valueEnd - valueStart );
-            size_t first = value.find_first_not_of( " \t\r\n" );
-            if ( string::npos == first )
-                continue;
-            value = value.substr( first, value.find_last_not_of( " \t\r\n" ) - first + 1 );
-            if ( find( values.begin(), values.end(), value ) != values.end() )
-                continue;
-            values.push_back( value );
-
-            const char * interpretation = NULL;
-            if ( string::npos != value.find( "compositeWithTrainedAlgorithmicMedia" ) )
-                interpretation = "photo combined with AI-generated elements";
-            else if ( string::npos != value.find( "trainedAlgorithmicMedia" ) )
-                interpretation = "created using generative AI";
-            else if ( string::npos != value.find( "algorithmicMedia" ) )
-                interpretation = "algorithmically generated or processed; this alone does not establish generative AI";
-
-            prf( "  DigitalSourceType:    %.*s\n",
-                 (int) min( value.size(), (size_t) 200 ), value.c_str() );
-            if ( interpretation )
-                prf( "  AI-use interpretation: %s (IPTC label)\n", interpretation );
-        }
+        const auto code = SourceCode( value );
+        const char * interpretation = nullptr;
+        if ( code == L"compositeWithTrainedAlgorithmicMedia" ) interpretation = "Edited using generative AI";
+        else if ( code == L"trainedAlgorithmicMedia" ) interpretation = "AI-generated";
+        else if ( code == L"digitalCapture" ) interpretation = "Camera capture declared";
+        else if ( code == L"algorithmicallyEnhanced" ) interpretation = "Algorithmic enhancement declared";
+        else if ( code == L"algorithmicMedia" )
+            interpretation = "algorithmically generated or processed; this alone does not establish generative AI";
+        wprf( L"  DigitalSourceType:    %.200ls\n", value.c_str() );
+        if ( interpretation ) prf( "  AI-use interpretation: %s (IPTC label)\n", interpretation );
     }
-
 #endif
 }
 
@@ -7845,7 +7831,7 @@ void PrintC2PAManifestNotice( const char * container )
 #endif
     prf( "%s: C2PA/JUMBF data block detected; Content Credentials may be present\n",
          container );
-    prf( "  The signature is not validated; assertion text is only searched for generative AI markers\n" );
+    prf( "  Embedded C2PA fields below are unverified; signatures and asset binding are not checked\n" );
     prf( "  Note: a manifest indicates provenance data, not by itself that AI was used\n" );
 }
 
@@ -7912,92 +7898,157 @@ void ReportGenerativeMetadata( const char * source, const char * finding )
 #endif
 }
 
-// Reads the definite-length UTF-8 strings used by C2PA CBOR. Bounds are relative to the
-// supplied metadata block; this lightweight scan does not validate the manifest structure.
-bool ReadC2paText( const BYTE *& cursor, const BYTE * end, size_t & length )
+
+namespace provenance
 {
-    if ( cursor == end || ( *cursor >> 5 ) != 3 )
-        return false;
-    length = *cursor++ & 31;
-    if ( length >= 24 )
-    {
-        if ( length > 26 )
-            return false;
-        const size_t bytes = (size_t) 1 << ( length - 24 );
-        if ( (size_t) ( end - cursor ) < bytes )
-            return false;
-        length = 0;
-        for ( size_t i = 0; i < bytes; i++ )
-            length = ( length << 8 ) | *cursor++;
-    }
-    return length <= (size_t) ( end - cursor );
+string agentName( const Value & agent )
+{
+    if ( agent.type == 3 ) return agent.text;
+    const auto & name = agent.field( "name" ).text;
+    const auto & version = agent.field( "version" ).text;
+    return version.empty() || name.empty() ? name : name + " " + version;
 }
 
-// Scan for a CBOR text key followed by a text value, rather than treating arbitrary
-// titles, embedded thumbnails and descriptions as assertion fields.
-bool HasC2paFieldText( const BYTE * data, size_t length, const char * key,
-                       const char * marker, bool exact )
+void describe( const Manifest & m, bool inherited )
 {
-    const size_t keyLength = strlen( key );
-    const size_t markerLength = strlen( marker );
-    if ( length <= keyLength || keyLength >= 24 )
-        return false;
-    const BYTE * end = data + length;
-    for ( const BYTE * candidate = data; (size_t) ( end - candidate ) > keyLength; candidate++ )
+    const char * origin = inherited ? "C2PA ingredient (signature not verified)" : "C2PA manifest (signature not verified)";
+    auto detail = [&]( const char * key, const string & value )
     {
-        if ( *candidate != ( 0x60 | keyLength ) || memcmp( candidate + 1, key, keyLength ) != 0 )
-            continue;
-        const BYTE * value = candidate + keyLength + 1;
-        size_t valueLength;
-        if ( !ReadC2paText( value, end, valueLength ) )
-            continue;
-        if ( exact ? valueLength == markerLength && memcmp( value, marker, markerLength ) == 0 :
-                     ContainsBytes( value, valueLength, marker ) )
-            return true;
-    }
-    return false;
-}
-void ScanC2paManifestText( const BYTE * data, size_t length )
-{
-    static const struct { const char * text; const char * finding; } markers[] =
-    {
-        { "digitalsourcetype/trainedAlgorithmicMedia", "digitalSourceType trainedAlgorithmicMedia" },
-        { "digitalsourcetype/compositeWithTrainedAlgorithmicMedia", "digitalSourceType compositeWithTrainedAlgorithmicMedia" },
-        { "Adobe Firefly", "generator Adobe Firefly" },
-        { "Adobe_Firefly", "generator Adobe Firefly" },
-        { "ChatGPT", "generator ChatGPT" },
-        { "OpenAI", "generator OpenAI" },
-        { "DALL-E", "generator DALL-E" },
-        { "DALL\xc2\xb7" "E", "generator DALL-E" },
-        { "Microsoft_Responsible_AI", "generator Microsoft Responsible AI" },
-        { "Image Creator from Designer", "generator Image Creator from Designer" },
-        { "Bing Image Creator", "generator Bing Image Creator" },
-        { "Midjourney", "generator Midjourney" },
-        { "Stable Diffusion", "generator Stable Diffusion" },
+        if ( !value.empty() )
+            prf( "  C2PA %s%s: %s\n", inherited ? "ingredient " : "", key, value.c_str() );
     };
-
-    vector<const char *> reported;
-    for ( const auto & marker : markers )
+    auto declare = [&]( const string & finding )
     {
-        if ( find_if( reported.begin(), reported.end(),
-                      [&]( const char * f ) { return 0 == strcmp( f, marker.finding ); } ) != reported.end() )
-            continue;
-        const bool isSourceType = 0 == strncmp( marker.text, "digitalsourcetype/", 18 );
-        bool found = false;
-        if ( isSourceType )
+        if ( inherited ) g_ai.ingredient = true;
+        ReportGenerativeMetadata( origin, finding.c_str() );
+    };
+    auto software = [&]( const char * key, string agent )
+    {
+        if ( agent.empty() ) return;
+        replace( agent.begin(), agent.end(), '_', ' ' );
+        detail( key, agent );
+        if ( !inherited ) NoteAdobePreference( SupportsAdobePreference( agent ) );
+        if ( const char * generator = FindGeneratorName( (const BYTE *)agent.data(), agent.size() ) )
+            declare( string( "generator " ) + generator );
+        else if ( agent.find( "Microsoft Responsible AI" ) != string::npos )
+            declare( "generator Microsoft Responsible AI" );
+    };
+    auto source = [&]( const Value & item, bool ingredient )
+    {
+        const auto & uri = item.field( "digitalSourceType" ).text;
+        if ( uri.empty() ) return;
+        detail( ingredient ? "ingredient source" : "source", uri );
+        const auto code = SourceCode( wstring( uri.begin(), uri.end() ) );
+        const bool ai = code == L"trainedAlgorithmicMedia" || code == L"compositeWithTrainedAlgorithmicMedia";
+        if ( ingredient || inherited )
         {
-            const string uri = string( "cv.iptc.org/newscodes/" ) + marker.text;
-            found = HasC2paFieldText( data, length, "digitalSourceType", ( "http://" + uri ).c_str(), true ) ||
-                    HasC2paFieldText( data, length, "digitalSourceType", ( "https://" + uri ).c_str(), true );
+            if ( !ai ) return;
+            g_ai.ingredient = true;
+            ReportGenerativeMetadata( "C2PA ingredient (signature not verified)", uri.c_str() );
+            return;
         }
+        if ( code == L"trainedAlgorithmicMedia" && !item.field( "action" ).text.empty() &&
+             item.field( "action" ).text != "c2pa.created" )
+            g_ai.edited = true;
         else
-            found = HasC2paFieldText( data, length, "name", marker.text, false ) ||
-                    HasC2paFieldText( data, length, "claim_generator", marker.text, false ) ||
-                    HasC2paFieldText( data, length, "softwareAgent", marker.text, false );
-        if ( found )
+            NoteSourceType( code );
+        if ( ai )
         {
-            reported.push_back( marker.finding );
-            ReportGenerativeMetadata( "C2PA manifest (signature not verified)", marker.finding );
+            declare( code == L"trainedAlgorithmicMedia" ? "digitalSourceType trainedAlgorithmicMedia"
+                                                       : "digitalSourceType compositeWithTrainedAlgorithmicMedia" );
+            detail( "interpretation", code == L"trainedAlgorithmicMedia" &&
+                ( item.field( "action" ).text.empty() || item.field( "action" ).text == "c2pa.created" )
+                ? "AI-generated" : "Edited using generative AI" );
+        }
+        else if ( code == L"digitalCapture" ) detail( "interpretation", "Camera capture declared" );
+        else if ( code == L"algorithmicallyEnhanced" ) detail( "interpretation", "Algorithmic enhancement declared" );
+    };
+    for ( const auto & claim : m.claims )
+    {
+        detail( "instance ID", claim.field( "instanceID" ).text );
+        const auto & info = claim.field( "claim_generator_info" );
+        if ( info.type == 4 )
+            for ( const auto & app : info.items ) software( "application", agentName( app ) );
+        else if ( info.type == 5 ) software( "application", agentName( info ) );
+        else software( "application", claim.field( "claim_generator" ).text );
+    }
+    for ( const auto & assertion : m.actions )
+    {
+        const auto & agents = assertion.field( "softwareAgents" );
+        auto action = [&]( const Value & item )
+        {
+            detail( "action", item.field( "action" ).text );
+            detail( "action time", item.field( "when" ).text );
+            detail( "action ID", item.field( "instanceID" ).text );
+            const auto & index = item.field( "softwareAgentIndex" );
+            if ( index.type == 0 && agents.type == 4 && index.number < agents.items.size() )
+                software( "software agent", agentName( agents.items[(size_t)index.number] ) );
+            else
+                software( "software agent", agentName( item.field( "softwareAgent" ) ) );
+            const auto & params = item.field( "parameters" );
+            detail( "model", agentName( params.field( "model" ) ) );
+            detail( "model name", params.field( "modelName" ).text );
+            detail( "model version", params.field( "modelVersion" ).text );
+            source( item, false );
+        };
+        const auto & list = assertion.field( "actions" );
+        if ( list.type == 4 )
+            for ( const auto & item : list.items ) action( item );
+        else source( assertion, false );
+    }
+    for ( const auto & item : m.ingredients )
+    {
+        const auto & relation = item.field( "relationship" ).text;
+        if ( relation == "componentOf" || relation == "parentOf" ) source( item, true );
+    }
+}
+} // namespace provenance
+
+void ScanC2paManifest( const BYTE * data, size_t length )
+{
+    if ( length < 8 ) return;
+    provenance::Store store;
+    // ISO BMFF UUID boxes can start with FullBox flags, purpose and a merkle offset.
+    for ( size_t offset : { 0u, 4u } )
+        if ( length >= offset + 17 && !memcmp( data + offset, "manifest\0", 9 ) )
+        {
+            data += offset + 17;
+            length -= offset + 17;
+            break;
+        }
+    if ( !store.boxes( { data, data + length, "" } ) )
+    {
+        prf( "  C2PA scan: incomplete or unsupported manifest store\n" );
+        return;
+    }
+    if ( store.manifests.empty() )
+    {
+        provenance::Manifest bare;
+        bare.actions.push_back( std::move( store.standalone ) );
+        provenance::describe( bare, false );
+        return;
+    }
+    // The last manifest is active. Follow only declared parent/component links.
+    map<string, const provenance::Manifest *> byUrl;
+    for ( const auto & m : store.manifests )
+        byUrl["self#jumbf=/c2pa/" + m.label] = &m;
+    const auto * active = &store.manifests.back();
+    vector<const provenance::Manifest *> pending{ active };
+    set<const provenance::Manifest *> seen{ active };
+    for ( size_t i = 0; i < pending.size(); i++ )
+    {
+        const auto * m = pending[i];
+        provenance::describe( *m, m != active );
+        for ( const auto & item : m->ingredients )
+        {
+            const auto & relation = item.field( "relationship" ).text;
+            if ( relation != "componentOf" && relation != "parentOf" ) continue;
+            for ( const char * key : { "activeManifest", "c2pa_manifest" } )
+            {
+                auto child = byUrl.find( item.field( key ).field( "url" ).text );
+                if ( child != byUrl.end() && seen.insert( child->second ).second )
+                    pending.push_back( child->second );
+            }
         }
     }
 }
@@ -8006,7 +8057,7 @@ void ScanC2paStreamRange( CStream * stream, __int64 offset, unsigned __int64 len
 {
     vector<BYTE> data;
     if ( ReadStreamRange( stream, offset, length, data ) )
-        ScanC2paManifestText( data.data(), data.size() );
+        ScanC2paManifest( data.data(), data.size() );
     else
         prf( "  C2PA data could not be read for assertion scanning (%I64u bytes)\n", length );
 }
@@ -8493,6 +8544,8 @@ void HandlePngTextValue( const string & key, const BYTE * value, size_t length )
 #ifdef IMGENAI_ONLY
     if ( key == "Software" )
         prf( "PNG Software: %s\n", PNGPrintableText( value, length ).c_str() );
+#else
+    if ( key == "Software" ) NoteAdobePreference( SupportsAdobePreference( PNGPrintableText( value, length ) ) );
 #endif
     CheckPngGeneratorText( key, value, length, true );
 }
@@ -9216,6 +9269,8 @@ const char * SummarizeCredentialReport( const string & report )
                  !HasCredentialStatus( status.Get(), L"signingCredential.trusted" ) )
                 return "Valid signature and asset binding; signer trust not established";
             const auto actions = ReadCredentialActions( active.Get() );
+            if ( actions.generativeEdit && actions.generated )
+                return "Trusted credential records AI generation and a generative edit";
             if ( actions.generativeEdit )
                 return "Trusted credential records a generative edit";
             if ( actions.generated )
@@ -9364,13 +9419,17 @@ void PrintImgenaiAssessment()
         if ( string::npos != colon &&
              ( 0 == line.find( "History Software Agent:" ) ||
                0 == line.find( "CreatorTool" ) ||
+               0 == line.find( "C2PA application:" ) ||
+               0 == line.find( "C2PA software agent:" ) ||
                0 == line.find( "C2PA SoftwareAgent" ) ||
                0 == line.find( "Software:" ) ||
                0 == line.find( "PNG Software:" ) ||
                0 == line.find( "ProcessingSoftware:" ) ) )
         {
             string value = line.substr( colon + 1 );
-            const char * generator = FindGeneratorName( (const BYTE *) value.data(), value.size() );
+            // Structured C2PA software fields were already evaluated in describe().
+            const bool structured = line.find( "C2PA application:" ) == 0 || line.find( "C2PA software agent:" ) == 0;
+            const char * generator = structured ? nullptr : FindGeneratorName( (const BYTE *) value.data(), value.size() );
             if ( generator )
             {
                 string field = line.substr( 0, colon );
@@ -9386,8 +9445,12 @@ void PrintImgenaiAssessment()
                 continue;
             }
             editor = ClassifyEditor( value );
+            NoteAdobePreference( SupportsAdobePreference( value ) );
         }
 
+        if ( 0 == line.find( "C2PA " ) && line.find( ':' ) != string::npos &&
+             editor == NotAnEditor && line.find( "C2PA remote manifest" ) != 0 )
+            otherEvidence.push_back( line );
         if ( 0 == line.find( "Make:" ) )
             cameraMake = line.substr( strlen( "Make:" ) );
         else if ( 0 == line.find( "Model:" ) )
@@ -9435,6 +9498,12 @@ void PrintImgenaiAssessment()
     else
         printf( "RESULT: Metadata cannot determine whether generative AI was used.\n" );
 
+    if ( g_ai.generated ) printf( "Classification: AI-generated\n" );
+    if ( g_ai.edited ) printf( "Classification: Edited using generative AI\n" );
+    if ( g_ai.ingredient ) printf( "Classification: Generative ingredient declared\n" );
+    if ( g_ai.capture ) printf( "Source: Camera capture declared\n" );
+    if ( g_ai.enhanced ) printf( "Source: Algorithmic enhancement declared\n" );
+    if ( g_ai.adobePreference ) printf( "%s\n", AdobePreferenceNote );
     if ( !aiEvidence.empty() || !olderEditors.empty() || !otherEvidence.empty() || !g_imgenaiSourceTypes.empty() ||
          !g_imgenaiRemoteManifests.empty() || !g_imgenaiUnparsedXmp.empty() || declaredAI )
         printf( "Metadata evidence:\n" );
@@ -9472,7 +9541,7 @@ void PrintImgenaiAssessment()
 
     if ( !declaredAI && !aiEvidence.empty() )
         printf( "An AI-capable tool in metadata does not establish that its generative-AI features were used.\n" );
-    if ( !declaredAI && aiEvidence.empty() )
+    if ( !declaredAI && aiEvidence.empty() && !hasC2PABlock )
         printf( "  No metadata indicating generative AI use was found.\n" );
     printf( "Metadata alone cannot rule out generative AI use.\n" );
 }
@@ -10308,7 +10377,7 @@ int ParseOldJpg( DWORD startingOffset = 0, __int64 maxLength = 0 )
     }
 
     for ( const auto & store : c2paStores )
-        ScanC2paManifestText( store.second.data(), store.second.size() );
+        ScanC2paManifest( store.second.data(), store.second.size() );
 
     return exifOffset;
 } //ParseOldJpg
@@ -12378,6 +12447,7 @@ void EnumerateIFD0( int depth, __int64 IFDOffset, __int64 headerBase, bool littl
                 ULONG stringOffset = ( head.count <= 4 ) ? ( IFDOffset - 4 ) : head.offset;
                 GetString( stringOffset + headerBase, acBuffer, _countof( acBuffer ), head.count );
                 prf( "Software:                             %s\n", acBuffer );
+                NoteAdobePreference( SupportsAdobePreference( acBuffer ) );
             }
             else if ( 306 == head.id && 2 == head.type )
             {

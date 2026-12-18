@@ -19,6 +19,16 @@ function Invoke-Imgenai([string[]] $Arguments, [int] $ExpectedExit = 0) {
     return ($lines -join "`n")
 }
 
+function Get-AdobeReports([string] $Path) {
+    $reports = @{ imgenai = (Invoke-Imgenai @($Path)) }
+    $idExe = Join-Path (Split-Path -Parent $Exe) 'id.exe'
+    if (Test-Path -LiteralPath $idExe) {
+        $reports['id'] = (& $idExe $Path) -join [Environment]::NewLine
+        if ($LASTEXITCODE -ne 0) { throw "id failed on $Path" }
+    }
+    return $reports
+}
+
 function Assert-Contains([string] $Output, [string] $Expected, [string] $Case) {
     if (-not $Output.Contains($Expected)) {
         throw "$Case expected '$Expected'.`n$Output"
@@ -31,6 +41,16 @@ $unknown = 'Metadata cannot determine whether generative AI was used.'
 $credential = 'C2PA/JUMBF data block detected'
 $c2paSourceType = 'C2PA manifest (signature not verified): digitalSourceType trainedAlgorithmicMedia'
 $cases = @(
+    @{ File = 'photoshop-28-1.jpg'; Result = $editor; Evidence = 'Preference state: unknown'; Copy = 'none' }
+    @{ File = 'photoshop-28-0.jpg'; Result = $editor; Absent = 'Preference state:'; Copy = 'none' }
+    @{ File = 'lightroom-10-1.jpg'; Result = $editor; Evidence = 'Preference state: unknown'; Copy = 'none' }
+    @{ File = 'classic-16-1.jpg'; Result = $editor; Evidence = 'Preference state: unknown'; Copy = 'none' }
+    @{ File = 'adobe-edit.jpg'; Result = $declared; Evidence = 'Classification: Edited using generative AI'; Copy = 'none' }
+    @{ File = 'adobe-unrelated-name.jpg'; Result = $editor; Absent = 'Adobe Firefly'; Copy = 'none' }
+    @{ File = 'adobe-unrelated-assertion.jpg'; Result = $editor; Absent = 'trainedAlgorithmicMedia'; Copy = 'none' }
+    @{ File = 'adobe-truncated.jpg'; Result = $unknown; Evidence = 'incomplete or unsupported manifest store'; Copy = 'none' }
+    @{ File = 'enhanced.jpg'; Result = $unknown; Evidence = 'Source: Algorithmic enhancement declared'; Copy = 'none' }
+    @{ File = 'ai-system.jpg'; Result = $declared; Evidence = 'IPTC AI System Used: Adobe Firefly'; Copy = 'none' }
     @{ File = 'plain.jpg'; Result = $unknown; Copy = 'same' }
     @{ File = 'firefly-caption.jpg'; Result = $unknown; Copy = 'same' }
     @{ File = 'generic-algorithmic.jpg'; Result = $unknown; Evidence = '/algorithmicMedia'; Copy = 'same' }
@@ -153,6 +173,44 @@ try {
             Assert-Contains $assessment $evidence $file
         }
         Write-Host "PASS $file"
+    }
+
+    $ingredient = Invoke-Imgenai @((Join-Path $images 'provenance/generative-ingredient.jpg'))
+    Assert-Contains $ingredient 'Classification: Generative ingredient declared' 'ingredient'
+    if ($ingredient.Contains('Classification: AI-generated')) { throw 'Ingredient classified as the current image.' }
+    Assert-Contains (Invoke-Imgenai @((Join-Path $images 'provenance/generated.jpg'))) 'Classification: AI-generated' 'generated'
+    Assert-Contains (Invoke-Imgenai @((Join-Path $images 'provenance/capture.jpg'))) 'Source: Camera capture declared' 'capture'
+
+    foreach ($file in 'DSC03771.jpg', 'DSC03771-2.jpg', 'DSC03771-3.jpg') {
+        $reports = Get-AdobeReports (Join-Path $images "lightroom-classic-16-1/$file")
+        $edited = $file -eq 'DSC03771-3.jpg'
+        $expected = if ($edited) { $declared } else { $editor }
+        Assert-Contains $reports.imgenai "RESULT: $expected" $file
+        if ($edited) { Assert-Contains $reports.imgenai 'Classification: Edited using generative AI' $file }
+        foreach ($tool in $reports.Keys) {
+            $output = $reports[$tool]
+            Assert-Contains $output 'Lightroom Classic 16.1' "$tool $file"
+            Assert-Contains $output 'Preference state: unknown' "$tool $file"
+            if ($edited) {
+                Assert-Contains $output 'C2PA software agent: Adobe Remove Object 1' "$tool $file"
+                Assert-Contains $output 'compositeWithTrainedAlgorithmicMedia' "$tool $file"
+                Assert-Contains $output 'C2PA interpretation: Edited using generative AI' "$tool $file"
+            } elseif ($output.Contains($credential) -or $output.Contains('Edited using generative AI')) {
+                throw "$tool reported an unexpected credential or generative edit in $file"
+            }
+        }
+        Write-Host "PASS Lightroom Classic 16.1 $file"
+    }
+
+    $reports = Get-AdobeReports (Join-Path $images 'adobe-edit.jpg')
+    foreach ($tool in $reports.Keys) {
+        foreach ($detail in @('Preference state: unknown', 'C2PA application: Adobe Photoshop 28.1',
+                'C2PA software agent: Adobe Firefly 3', 'C2PA action time: 2026-12-17T13:00:00Z',
+                'C2PA instance ID: xmp.iid:sample', 'C2PA model name: Sample model', 'C2PA model version: 2',
+                'C2PA interpretation: Edited using generative AI')) {
+            Assert-Contains $reports[$tool] $detail "$tool adobe-edit.jpg"
+        }
+        Write-Host "PASS $tool Adobe credential details"
     }
 
     $verifier = Join-Path (Split-Path -Parent $Exe) 'c2patool.exe'

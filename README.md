@@ -13,7 +13,7 @@ The same source builds a second tool, `imgenai`, which reports whether an image'
 
 ## Building
 
-Both tools build with the Microsoft C++ compiler for x64. Run the commands from an x64 Visual Studio Developer Command Prompt (or after running `vcvars64.bat`) in the repository directory. The source is `id.cxx` plus `djl_strm.hxx`. The required Windows libraries are linked with `#pragma comment`.
+Both tools build with the Microsoft C++ compiler for x64. Run the commands from an x64 Visual Studio Developer Command Prompt (or after running `vcvars64.bat`) in the repository directory. The source is `id.cxx` with `djl_strm.hxx` and `provenance.hxx`. The required Windows libraries are linked with `#pragma comment`.
 
 To build `id.exe`, run `m.bat`, which runs:
 
@@ -183,7 +183,7 @@ Embedded image found: offset 314368 length 2128644  embedded image header: 0x600
 
 ### JPG with generative AI metadata
 
-This is the [IPTC example image](https://iptc.org/news/iptc-photo-metadata-standard-2025-1-adds-ai-properties/) made with Bing Image Creator. id prints the IPTC source type and what it means. It also notes the C2PA manifest and lists AI markers found by the manifest’s CBOR key/value scan. The hex dump is the IPTC-IIM block in the Photoshop APP13 segment.
+This is the [IPTC example image](https://iptc.org/news/iptc-photo-metadata-standard-2025-1-adds-ai-properties/) made with Bing Image Creator. id prints the IPTC source type and what it means. It also displays unverified C2PA fields. The excerpt below shows the older output format. The hex dump is the IPTC-IIM block in the Photoshop APP13 segment.
 
 ```
 parsing input file C:\Users\david\OneDrive\imgenai\tests\images\iptc-bing-robot.jpeg
@@ -392,19 +392,31 @@ The exit code is 0 when the assessment completes, 1 for a usage error, and 2 whe
 
 ### Sample
 
+The [Firefly-edited photo](tests/images/wikimedia/bentley-firefly-1a.jpg) from the test suite records both Lightroom and Photoshop. The C2PA action identifies the generative edit.
+
 ```
 RESULT: Metadata declares generative AI use.
+Classification: Edited using generative AI
 Metadata evidence:
-  DigitalSourceType: http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia
-  Generative AI declaration: IPTC AI Prompt Information
-  Generative AI declaration: IPTC AI Prompt Writer Name
-  Generative AI declaration: IPTC AI System Used
-  Generative AI declaration: C2PA manifest (signature not verified): digitalSourceType trainedAlgorithmicMedia
-  Generative AI declaration: C2PA manifest (signature not verified): generator Microsoft Responsible AI
-  Generative AI declaration: C2PA manifest (signature not verified): generator Image Creator from Designer
+  Generative AI declaration: C2PA manifest (signature not verified): generator Adobe Firefly
+  Generative AI declaration: C2PA manifest (signature not verified): digitalSourceType compositeWithTrainedAlgorithmicMedia
+  CreatorTool           : Adobe Photoshop Lightroom Classic 14.0.1 (Windows)
+  History Software Agent: Adobe Photoshop Lightroom Classic 14.0.1 (Windows)
+  History Software Agent: Adobe Photoshop 26.1 (Windows)
+  C2PA application: Adobe Photoshop 26.1.0
+  Software:                             Adobe Photoshop 26.1 (Windows)
   JPEG: C2PA/JUMBF data block detected; Content Credentials may be present
+  C2PA instance ID: xmp.iid:39c7836a-4473-e14f-8a11-a72fd9197663
+  C2PA action: c2pa.edited
+  C2PA software agent: Adobe Firefly
+  C2PA source: http://cv.iptc.org/newscodes/digitalsourcetype/compositeWithTrainedAlgorithmicMedia
+  C2PA interpretation: Edited using generative AI
 Metadata alone cannot rule out generative AI use.
 ```
+
+The first `RESULT:` line summarizes the evidence. When the metadata specifies how AI was used, additional lines distinguish generation, generative editing and a generative ingredient. A file can have multiple declarations. A camera capture or algorithmic enhancement alone leaves generative use unknown.
+
+Both tools show supported C2PA fields when present, including the application, software agent, action time, model and instance ID. The embedded scan treats the last manifest as active and follows parent and component ingredient links. It reads selected CBOR claims, actions and ingredients, skips unrelated assertions and limits nesting, field length and record count. Unsupported or incomplete stores can leave evidence unread. The scan does not validate assertion hashes, signatures or asset binding. Use `imgenai -c` for validation.
 
 ### What counts as a declaration
 
@@ -417,13 +429,15 @@ None of these are signature-checked. XMP properties are matched by namespace, an
 | XMP | `photoshop:Credit` | The value is `Made with Google AI` or `Edited with Google AI`, as Google Photos writes. |
 | XMP | `xmp:CreatorTool`, `stEvt:softwareAgent` (edit history) | The value names a generator, such as Midjourney, Firefly, DALL-E, Stable Diffusion, ComfyUI, NovelAI, Ideogram or Google Gemini. |
 | XMP, PNG `AIGC` text | TC260 `AIGC`, the implicit label from China's GB 45438-2025 | The label is 1, meaning AI-generated. Labels 2 and 3 (possibly and suspected AI-generated) appear only in `id` output. |
-| C2PA manifest | CBOR key/value pairs in the JUMBF data | The scan looks for a generative IPTC source type or a generator in a software-related field. It does not establish the active manifest, assertion ownership, or signer trust. Use `-c` to validate the signature and asset binding. |
+| C2PA manifest | Actions, linked ingredients and software fields | A source type declares generative use or a software field names a known generator. A name in an unrelated assertion is ignored. |
 | PNG text (`tEXt`, `zTXt`, `iTXt`) | Generator keys such as `parameters`, `prompt` and `workflow`, plus `Comment` and `Description` | The value holds generation settings. Recognized writers are Stable Diffusion WebUI and its forks, ComfyUI, InvokeAI, Fooocus and Easy Diffusion. JSON settings like NovelAI's also count when a seed, positive step count, and sampler have valid values. For ComfyUI, `imgenai` traces recognized image inputs from save nodes back to a sampler. It leaves mixed save paths and workflow-only metadata inconclusive. Legacy InvokeAI `Dream` values need recognizable command-line options, and a Midjourney `Description` needs recognizable prompt flags along with the job ID. Compressed chunks are decompressed, and APNG `comf` chunks are read too. |
 | EXIF `UserComment`, GIF and JPEG comments | The comment text | The text holds generation settings. UserComment is decoded from ASCII or from UTF-16 in either byte order. |
 | EXIF | `Make`, `Model` | ComfyUI writes graph metadata in these fields for WebP and AVIF. `imgenai` reads the full `prompt:{` field to assess the saved image path. |
 | EXIF, PNG | `Software`, PNG `Source` | The value names a generator. |
 
 ### AI-capable editors
+
+Adobe documents a desktop preference for disabling generative features in [Photoshop 28.1](https://helpx.adobe.com/uk/photoshop/desktop/generative-ai/turn-generative-ai-features-off-or-on.html), [Lightroom 10.1](https://helpx.adobe.com/lightroom/desktop/edit-photos/turn-generative-ai-features-off-or-on.html) and [Lightroom Classic 16.1](https://helpx.adobe.com/lightroom-classic/desktop/process-and-develop-photos/turn-generative-ai-features-on-or-off.html). For these versions and later, both tools report `Preference state: unknown`. The version identifies a capability. No documented export tag was found for the preference, and an image may retain edits made before a setting changed.
 
 A software field that names one of these editors gives the AI-capable editor result: Adobe Photoshop, Lightroom and Camera Raw, Topaz, Luminar Neo, ON1 Photo RAW, Canva, Picsart, PhotoDirector, Affinity, ACDSee Photo Studio, Google Photos and Samsung Photo Assist. The software fields are CreatorTool, the edit history, and EXIF or PNG `Software`. Names are heuristic aliases matched as whole words, so "Canvas" doesn't match Canva.
 

@@ -329,7 +329,58 @@ def make_variant_fixtures():
                                               'xmlns:dcterms="http://purl.org/dc/terms/"')))
 
 
+def make_adobe_fixtures():
+    """Synthetic metadata, not actual exports or cryptographic credentials."""
+    for name, editor in [('photoshop-28-1', 'Adobe Photoshop 28.1 (Windows)'),
+                         ('photoshop-28-0', 'Adobe Photoshop 28.0 (Macintosh)'),
+                         ('lightroom-10-1', 'Adobe Lightroom 10.1'),
+                         ('classic-16-1', 'Adobe Photoshop Lightroom Classic 16.1 (Windows)')]:
+        write(name + '.jpg', with_xmp(creator_tool(editor)))
+    write('enhanced.jpg', with_xmp(xmp('Iptc4xmpExt:DigitalSourceType="algorithmicallyEnhanced"')))
+    write('ai-system.jpg', with_xmp(xmp('Iptc4xmpExt:AISystemUsed="Adobe Firefly" '
+                                         'Iptc4xmpExt:AISystemVersionUsed="3"')))
+
+    def encode(value):
+        # Short CBOR strings, arrays, maps and index 0 suffice for these examples.
+        if isinstance(value, dict):
+            return bytes([0xa0 + len(value)]) + b''.join(encode(k) + encode(v) for k, v in value.items())
+        if isinstance(value, list):
+            return bytes([0x80 + len(value)]) + b''.join(map(encode, value))
+        if value == 0:
+            return b'\0'
+        data = value.encode()
+        return (bytes([0x60 + len(data)]) if len(data) < 24 else bytes([0x78, len(data)])) + data
+
+    def jumb(kind, label, content):
+        uuid = kind + bytes.fromhex('00110010800000aa00389b71')
+        return box(b'jumb', box(b'jumd', uuid + b'\x03' + label + b'\0') + content)
+
+    def manifest(item, label=b'c2pa.actions.v2'):
+        assertion = jumb(b'cbor', label, box(b'cbor', encode(item)))
+        claim = {'instanceID': 'xmp.iid:sample', 'claim_generator_info':
+                 {'name': 'Adobe Photoshop', 'version': '28.1'}}
+        return jumb(b'c2ma', b'urn:c2pa:sample',
+                    jumb(b'c2as', b'c2pa.assertions', assertion) +
+                    jumb(b'c2cl', b'c2pa.claim.v2', box(b'cbor', encode(claim))))
+
+    def image(name, data):
+        plain = read('plain.jpg')
+        write(name + '.jpg', plain[:2] + segment(0xeb, b'JP\0\x01\0\0\0\x01' +
+              jumb(b'c2pa', b'c2pa', data)) + plain[2:])
+
+    source = 'http://cv.iptc.org/newscodes/digitalsourcetype/'
+    action = {'action': 'c2pa.edited', 'softwareAgentIndex': 0,
+              'digitalSourceType': source + 'compositeWithTrainedAlgorithmicMedia',
+              'when': '2026-12-17T13:00:00Z', 'parameters': {'modelName': 'Sample model', 'modelVersion': '2'}}
+    edit = manifest({'softwareAgents': [{'name': 'Adobe Firefly', 'version': '3'}], 'actions': [action]})
+    image('adobe-edit', edit)
+    image('adobe-unrelated-name', manifest({'name': 'Adobe Firefly', 'actions': [{'action': 'c2pa.opened'}]}))
+    image('adobe-unrelated-assertion', manifest(action, b'example.notes'))
+    image('adobe-truncated', edit[:-12])
+
+
 if __name__ == '__main__':
+    make_adobe_fixtures()
     make_variant_fixtures()
     make_jpeg_fixtures()
     make_png_fixtures()
