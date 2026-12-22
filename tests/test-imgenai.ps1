@@ -102,6 +102,11 @@ $cases = @(
     @{ File = 'midjourney-creatortool.jpg'; Result = $declared; Evidence = 'CreatorTool names Midjourney'; Copy = 'plain' }
     @{ File = 'https-source-type.jpg'; Result = $declared; Evidence = 'https://cv.iptc.org/'; Copy = 'plain' }
     @{ File = 'google-edited.jpg'; Result = $declared; Evidence = 'Edited with Google AI'; Copy = 'plain' }
+    @{ File = 'png-raw-profile-exif.png'; Result = $declared; Evidence = 'EXIF UserComment: Stable Diffusion WebUI'; Copy = 'none' }
+    @{ File = 'png-raw-profile-app1.png'; Result = $declared; Evidence = 'EXIF UserComment: Stable Diffusion WebUI'; Copy = 'none' }
+    @{ File = 'c2pa-transcoded-generation.jpg'; Result = $declared; Evidence = 'Classification: AI-generated'; Copy = 'none' }
+    @{ File = 'c2pa-edited-generation.jpg'; Result = $declared; Evidence = 'Classification: Generative ingredient declared'; Absent = 'Classification: AI-generated'; Copy = 'none' }
+    @{ File = 'apple-clean-up.jpg'; Result = $declared; Evidence = 'Generative AI declaration: Apple Photos Generative Edit: Clean Up'; Copy = 'plain' }
     @{ File = 'alt-wrapped-ai-field.jpg'; Result = $declared; Evidence = 'IPTC AI Prompt Information'; Copy = 'plain' }
     @{ File = 'malformed-xmp-partial.jpg'; Result = $declared; Evidence = '/trainedAlgorithmicMedia'; Copy = 'plain' }
     @{ File = 'malformed-xmp-mention.jpg'; Result = $unknown; Evidence = 'Malformed XMP mentions: trainedAlgorithmicMedia'; Copy = 'plain' }
@@ -173,6 +178,27 @@ try {
             Assert-Contains $assessment $evidence $file
         }
         Write-Host "PASS $file"
+    }
+
+    foreach ($file in 'png-raw-profile-exif.png', 'png-raw-profile-app1.png') {
+        $reports = Get-AdobeReports (Join-Path $images $file)
+        if ($reports.id) {
+            Assert-Contains $reports.id 'PNG EXIF from Raw profile type' "id $file"
+            Assert-Contains $reports.id 'EXIF UserComment: Stable Diffusion WebUI' "id $file"
+        }
+        Write-Host "PASS $file id"
+    }
+    $reports = Get-AdobeReports (Join-Path $images 'c2pa-transcoded-generation.jpg')
+    if ($reports.id) { Assert-Contains $reports.id 'C2PA interpretation: AI-generated (this manifest only re-encodes its parent)' 'id transcode' }
+
+    foreach ($credit in @(
+        @('apple-clean-up.jpg', 'Edited using generative AI'),
+        @('google-edited.jpg', 'Edited using generative AI'))) {
+        $file, $expected = $credit
+        $reports = Get-AdobeReports (Join-Path $images $file)
+        Assert-Contains $reports.imgenai "Classification: $expected" $file
+        if ($reports.id) { Assert-Contains $reports.id "AI-use interpretation: $expected (credit)" "id $file" }
+        Write-Host "PASS $file classification"
     }
 
     $ingredient = Invoke-Imgenai @((Join-Path $images 'provenance/generative-ingredient.jpg'))

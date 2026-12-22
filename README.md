@@ -416,7 +416,7 @@ Metadata alone cannot rule out generative AI use.
 
 The first `RESULT:` line summarizes the evidence. When the metadata specifies how AI was used, additional lines distinguish generation, generative editing and a generative ingredient. A file can have multiple declarations. A camera capture or algorithmic enhancement alone leaves generative use unknown.
 
-Both tools show supported C2PA fields when present, including the application, software agent, action time, model and instance ID. The embedded scan treats the last manifest as active and follows parent and component ingredient links. It reads selected CBOR claims, actions and ingredients, skips unrelated assertions and limits nesting, field length and record count. Unsupported or incomplete stores can leave evidence unread. The scan does not validate assertion hashes, signatures or asset binding. Use `imgenai -c` for validation.
+Both tools show supported C2PA fields when present, including the application, software agent, action time, model and instance ID. The embedded scan treats the last manifest as active and follows parent and component ingredient links. When the active manifest only re-encodes its parent (its actions are `c2pa.transcoded` or `c2pa.repackaged`, plus any `c2pa.opened`), as Gemini exports do, the nearest parent with other actions classifies the file. `c2pa.opened` alone isn't enough, because signing tools add it for any parent. It reads selected CBOR claims, actions and ingredients, skips unrelated assertions and limits nesting, field length and record count. Unsupported or incomplete stores can leave evidence unread. The scan does not validate assertion hashes, signatures or asset binding. Use `imgenai -c` for validation.
 
 ### What counts as a declaration
 
@@ -426,7 +426,7 @@ None of these are signature-checked. XMP properties are matched by namespace, an
 |---|---|---|
 | XMP | `Iptc4xmpExt:DigitalSourceType` | The value is `trainedAlgorithmicMedia` or `compositeWithTrainedAlgorithmicMedia`. The IPTC newscodes prefix can use `http` or `https` or be omitted, and a trailing slash is allowed. |
 | XMP | `Iptc4xmpExt:AISystemUsed`, `AISystemVersionUsed`, `AIPromptInformation`, `AIPromptWriterName` | Any non-empty value. These fields were added in IPTC Photo Metadata 2025.1. |
-| XMP | `photoshop:Credit` | The value is `Made with Google AI` or `Edited with Google AI`, as Google Photos writes. |
+| XMP | `photoshop:Credit` | The value is `Made with Google AI` or `Edited with Google AI`, as Google Photos writes, or starts with `Apple Photos Generative Edit`, as Apple Photos writes for edits such as Clean Up (`Apple Photos Generative Edit: Clean Up`). |
 | XMP | `xmp:CreatorTool`, `stEvt:softwareAgent` (edit history) | The value names a generator, such as Midjourney, Firefly, DALL-E, Stable Diffusion, ComfyUI, NovelAI, Ideogram or Google Gemini. |
 | XMP, PNG `AIGC` text | TC260 `AIGC`, the implicit label from China's GB 45438-2025 | The label is 1, meaning AI-generated. Labels 2 and 3 (possibly and suspected AI-generated) appear only in `id` output. |
 | C2PA manifest | Actions, linked ingredients and software fields | A source type declares generative use or a software field names a known generator. A name in an unrelated assertion is ignored. |
@@ -464,7 +464,7 @@ These are listed as evidence, but the result stays "cannot determine":
 
 ### Where metadata is read
 
-XMP is read from JPEG (including Extended XMP), TIFF-based raw files, CR3, PNG, WebP, HEIF/AVIF, JPEG 2000 and JPEG XL. C2PA manifests are read from JPEG APP11, PNG `caBX`, WebP `C2PA`, ISO BMFF (HEIF, AVIF, MP4), JPEG 2000 and JPEG XL. A manifest split over several JPEG APP11 segments is reassembled. In 8-bit RGBA PNGs up to 16 megapixels, `imgenai` also checks the alpha channel for NovelAI’s gzip-compressed metadata. It validates the payload checksum and reports the metadata without validating a NovelAI signature. In `imgenai`, Extended XMP must be referenced by standard XMP, cover the declared size without overlapping chunks, and match the reference digest.
+XMP is read from JPEG (including Extended XMP), TIFF-based raw files, CR3, PNG (including `Raw profile type xmp` and `APP1` text), WebP, HEIF/AVIF, JPEG 2000 and JPEG XL. C2PA manifests are read from JPEG APP11, PNG `caBX`, WebP `C2PA`, ISO BMFF (HEIF, AVIF, MP4), JPEG 2000 and JPEG XL. A manifest split over several JPEG APP11 segments is reassembled. PNG EXIF is read from the `eXIf` chunk or, when there is none, from `Raw profile type exif` or `APP1` text, as ImageMagick and Google write it. In 8-bit RGBA PNGs up to 16 megapixels, `imgenai` also checks the alpha channel for NovelAI’s gzip-compressed metadata. It validates the payload checksum and reports the metadata without validating a NovelAI signature. In `imgenai`, Extended XMP must be referenced by standard XMP, cover the declared size without overlapping chunks, and match the reference digest.
 
 These aren't read:
 - Brotli-compressed C2PA or JPEG XL metadata boxes.

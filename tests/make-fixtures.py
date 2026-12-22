@@ -261,8 +261,8 @@ def with_xmp(packet):
     return plain[:2] + segment(0xe1, b'http://ns.adobe.com/xap/1.0/\0' + packet) + plain[2:]
 
 
-def with_user_comment(comment, little_endian):
-    """plain.jpg plus an EXIF APP1 whose Exif IFD holds only a UserComment."""
+def user_comment_tiff(comment, little_endian):
+    """A TIFF/EXIF structure whose Exif IFD holds only a UserComment."""
     e = '<' if little_endian else '>'
     tiff = (b'II' if little_endian else b'MM') + struct.pack(e + 'HI', 42, 8)
     exif_ifd = 8 + 2 + 12 + 4
@@ -270,8 +270,20 @@ def with_user_comment(comment, little_endian):
     ifd0 = struct.pack(e + 'H', 1) + struct.pack(e + 'HHII', 0x8769, 4, 1, exif_ifd) + struct.pack(e + 'I', 0)
     exif = struct.pack(e + 'H', 1) + struct.pack(e + 'HHII', 0x9286, 7, len(comment), data_offset) + \
         struct.pack(e + 'I', 0)
+    return tiff + ifd0 + exif + comment
+
+
+def with_user_comment(comment, little_endian):
+    """plain.jpg plus an EXIF APP1 whose Exif IFD holds only a UserComment."""
     plain = read('plain.jpg')
-    return plain[:2] + segment(0xe1, b'Exif\0\0' + tiff + ifd0 + exif + comment) + plain[2:]
+    return plain[:2] + segment(0xe1, b'Exif\0\0' + user_comment_tiff(comment, little_endian)) + plain[2:]
+
+
+def raw_profile(key, name, data):
+    """A zTXt chunk in ImageMagick's raw profile form: name, byte count, then hex digits."""
+    digits = data.hex()
+    body = '\n%s\n%8d\n%s\n' % (name, len(data), '\n'.join(digits[i:i + 72] for i in range(0, len(digits), 72)))
+    return png_chunk(b'zTXt', key.encode() + b'\0\0' + zlib.compress(body.encode()))
 
 
 def creator_tool(value):
@@ -310,6 +322,16 @@ def make_variant_fixtures():
     # Item 7: Google Photos credit for generative edits.
     write('google-edited.jpg', with_xmp(xmp('photoshop:Credit="Edited with Google AI"',
                                             'xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"')))
+    # Apple Photos credit for Clean Up, without the source type it writes alongside.
+    write('apple-clean-up.jpg', with_xmp(xmp('photoshop:Credit="Apple Photos Generative Edit: Clean Up"',
+                                             'xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"')))
+
+    # EXIF kept as hex in PNG text: ImageMagick's exif profile has the APP1 prefix; Google's APP1 doesn't.
+    comment = b'ASCII\0\0\0' + settings.encode()
+    write('png-raw-profile-exif.png', png([raw_profile('Raw profile type exif', 'exif',
+                                                       b'Exif\0\0' + user_comment_tiff(comment, True))]))
+    write('png-raw-profile-app1.png', png([raw_profile('Raw profile type APP1', 'generic profile',
+                                                       user_comment_tiff(comment, False))]))
 
     # Item 8: a declaration wrapped in rdf:Alt, and two malformed packets.
     write('alt-wrapped-ai-field.jpg', with_xmp(
@@ -377,6 +399,24 @@ def make_adobe_fixtures():
     image('adobe-unrelated-name', manifest({'name': 'Adobe Firefly', 'actions': [{'action': 'c2pa.opened'}]}))
     image('adobe-unrelated-assertion', manifest(action, b'example.notes'))
     image('adobe-truncated', edit[:-12])
+
+    # Gemini-style export: the active manifest only opens and transcodes a parent that generated
+    # the image. With an edit instead of the transcode, the parent stays an ingredient.
+    def store(name, parent_action, child_actions):
+        def claim_manifest(label, assertions):
+            boxes = b''.join(jumb(b'cbor', kind, box(b'cbor', encode(item))) for kind, item in assertions)
+            claim = {'instanceID': 'xmp.iid:' + label, 'claim_generator_info': {'name': 'Sample generator'}}
+            return jumb(b'c2ma', label.encode(), jumb(b'c2as', b'c2pa.assertions', boxes) +
+                        jumb(b'c2cl', b'c2pa.claim.v2', box(b'cbor', encode(claim))))
+        parent = claim_manifest('urn:c2pa:parent', [(b'c2pa.actions.v2', {'actions': [parent_action]})])
+        ingredient = {'relationship': 'parentOf', 'activeManifest': {'url': 'self#jumbf=/c2pa/urn:c2pa:parent'}}
+        child = claim_manifest('urn:c2pa:child', [(b'c2pa.actions.v2', {'actions': child_actions}),
+                                                  (b'c2pa.ingredient.v3', ingredient)])
+        image(name, parent + child)
+
+    created = {'action': 'c2pa.created', 'digitalSourceType': source + 'trainedAlgorithmicMedia'}
+    store('c2pa-transcoded-generation', created, [{'action': 'c2pa.opened'}, {'action': 'c2pa.transcoded'}])
+    store('c2pa-edited-generation', created, [{'action': 'c2pa.opened'}, {'action': 'c2pa.edited'}])
 
 
 if __name__ == '__main__':

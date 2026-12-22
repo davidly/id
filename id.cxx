@@ -7570,6 +7570,15 @@ struct ImgenaiXmpEvidence
 const char * FindGeneratorName( const BYTE * text, size_t length );
 char FindAigcLabel( const BYTE * value, size_t length );
 
+// Apple Photos credits a generative edit as "Apple Photos Generative Edit: <feature>", for example
+// "Apple Photos Generative Edit: Clean Up", alongside compositeWithTrainedAlgorithmicMedia.
+static const WCHAR g_appleGenerativeEdit[] = L"Apple Photos Generative Edit";
+
+bool IsAppleGenerativeEditCredit( const wstring & value )
+{
+    return 0 == value.compare( 0, _countof( g_appleGenerativeEdit ) - 1, g_appleGenerativeEdit );
+}
+
 ImgenaiXmpEvidence ReadImgenaiXmp( const char * data, size_t length )
 {
     ImgenaiXmpEvidence evidence;
@@ -7630,8 +7639,10 @@ ImgenaiXmpEvidence ReadImgenaiXmp( const char * data, size_t length )
         else if ( field == 3 )
             evidence.declarations.push_back( L"IPTC AI Prompt Information" );
         // Google Photos credits: "Made with Google AI" for generated images and
-        // "Edited with Google AI" for generative edits such as Magic Editor.
-        else if ( field == 4 && ( value == L"Made with Google AI" || value == L"Edited with Google AI" ) )
+        // "Edited with Google AI" for generative edits such as Magic Editor. Apple Photos
+        // credits generative edits too.
+        else if ( field == 4 && ( value == L"Made with Google AI" || value == L"Edited with Google AI" ||
+                                  IsAppleGenerativeEditCredit( value ) ) )
             evidence.declarations.push_back( value );
         else if ( field == 5 )
             evidence.declarations.push_back( L"IPTC AI System Version Used: " + value );
@@ -7724,7 +7735,7 @@ ImgenaiXmpEvidence ReadImgenaiXmp( const char * data, size_t length )
         static const char * terms[] =
         {
             "trainedAlgorithmicMedia", "compositeWithTrainedAlgorithmicMedia", "AISystemUsed",
-            "AIPromptInformation", "Made with Google AI", "Edited with Google AI"
+            "AIPromptInformation", "Made with Google AI", "Edited with Google AI", "Apple Photos Generative Edit"
         };
         for ( const char * term : terms )
             if ( ContainsBytes( (const BYTE *) data, length, term ) )
@@ -7767,7 +7778,7 @@ void PrintDigitalSourceType( const char * data, size_t length )
     for ( const auto & value : evidence.declarations )
     {
         g_ai.generated |= value == L"Made with Google AI";
-        g_ai.edited |= value == L"Edited with Google AI";
+        g_ai.edited |= value == L"Edited with Google AI" || IsAppleGenerativeEditCredit( value );
     }
     g_imgenaiSourceTypes.insert( g_imgenaiSourceTypes.end(), evidence.sourceTypes.begin(), evidence.sourceTypes.end() );
     g_imgenaiDeclarations.insert( g_imgenaiDeclarations.end(), evidence.declarations.begin(), evidence.declarations.end() );
@@ -7779,7 +7790,12 @@ void PrintDigitalSourceType( const char * data, size_t length )
             g_imgenaiUnparsedXmp.push_back( term );
 #else
     for ( const auto & field : evidence.declarations )
+    {
         if ( field.find( L"IPTC AI System" ) == 0 ) wprf( L"  %.1024ls\n", field.c_str() );
+        else if ( field == L"Made with Google AI" ) prf( "  AI-use interpretation: AI-generated (credit)\n" );
+        else if ( field == L"Edited with Google AI" || IsAppleGenerativeEditCredit( field ) )
+            prf( "  AI-use interpretation: Edited using generative AI (credit)\n" );
+    }
     for ( const auto & value : evidence.sourceTypes )
     {
         const auto code = SourceCode( value );
@@ -8004,6 +8020,85 @@ void describe( const Manifest & m, bool inherited )
 }
 } // namespace provenance
 
+// A manifest whose actions only re-encode its parent describes the same content: c2pa.transcoded and
+// c2pa.repackaged are non-editorial in the C2PA specification. Gemini exports its images this way, as
+// "opened" and "transcoded" over the manifest that generated or edited the image. The nearest manifest
+// down the parentOf chain with other actions then classifies this file. c2pa.opened alone isn't enough:
+// signing tools add it for any parent, whether or not the content changed.
+void ClassifyThroughFormatChanges( const provenance::Manifest * active,
+                                   const map<string, const provenance::Manifest *> & byUrl )
+{
+    auto items = []( const provenance::Manifest & m )
+    {
+        vector<const provenance::Value *> list;
+        for ( const auto & assertion : m.actions )
+        {
+            const auto & actions = assertion.field( "actions" );
+            if ( actions.type == 4 )
+                for ( const auto & item : actions.items ) list.push_back( &item );
+            else
+                list.push_back( &assertion );
+        }
+        return list;
+    };
+    auto formatOnly = [&]( const provenance::Manifest & m )
+    {
+        bool converted = false;
+        for ( const auto * item : items( m ) )
+        {
+            const auto & action = item->field( "action" ).text;
+            if ( action == "c2pa.transcoded" || action == "c2pa.repackaged" ) converted = true;
+            else if ( action != "c2pa.opened" ) return false;
+        }
+        return converted;
+    };
+
+    const provenance::Manifest * m = active;
+    set<const provenance::Manifest *> seen{ m };
+    while ( formatOnly( *m ) )
+    {
+        const provenance::Manifest * parent = nullptr;
+        int parents = 0;
+        for ( const auto & item : m->ingredients )
+        {
+            if ( item.field( "relationship" ).text != "parentOf" ) continue;
+            parents++;
+            for ( const char * key : { "activeManifest", "c2pa_manifest" } )
+            {
+                auto found = byUrl.find( item.field( key ).field( "url" ).text );
+                if ( found != byUrl.end() ) parent = found->second;
+            }
+        }
+        if ( 1 != parents || !parent || !seen.insert( parent ).second )
+            return;
+        m = parent;
+    }
+    if ( m == active )
+        return;
+
+    bool generated = false, edited = false;
+    for ( const auto * item : items( *m ) )
+    {
+        const auto & uri = item->field( "digitalSourceType" ).text;
+        const auto code = SourceCode( wstring( uri.begin(), uri.end() ) );
+        const auto & action = item->field( "action" ).text;
+        if ( code == L"compositeWithTrainedAlgorithmicMedia" )
+            edited = true;
+        else if ( code == L"trainedAlgorithmicMedia" )
+            ( action.empty() || action == "c2pa.created" ? generated : edited ) = true;
+    }
+    if ( generated )
+    {
+        g_ai.generated = true;
+        prf( "  C2PA interpretation: AI-generated (this manifest only re-encodes its parent)\n" );
+    }
+    if ( edited )
+    {
+        g_ai.edited = true;
+        prf( "  C2PA interpretation: Edited using generative AI (this manifest only re-encodes its parent)\n" );
+    }
+}
+
 void ScanC2paManifest( const BYTE * data, size_t length )
 {
     if ( length < 8 ) return;
@@ -8051,6 +8146,7 @@ void ScanC2paManifest( const BYTE * data, size_t length )
             }
         }
     }
+    ClassifyThroughFormatChanges( active, byUrl );
 }
 
 void ScanC2paStreamRange( CStream * stream, __int64 offset, unsigned __int64 length )
@@ -8534,11 +8630,91 @@ string PNGPrintableText( const BYTE * bytes, size_t length );
 
 // A PNG text value after any decompression: XMP, the Software line used by the imgenai
 // assessment, and the generator checks.
+// EXIF that a PNG keeps in a "Raw profile type" text chunk, parsed after the chunks if there's no eXIf.
+vector<BYTE> g_PngRawProfileExif;
+string g_PngRawProfileKey;
+
+// ImageMagick, and Google for Gemini images, store profiles in PNG text as "Raw profile type <name>":
+// a newline, the profile name, a newline, the decimal byte count, then the bytes as hex digits.
+bool DecodePngRawProfile( const BYTE * value, size_t length, vector<BYTE> & profile )
+{
+    profile.clear();
+    size_t i = 0;
+    auto space = [&]() { return value[ i ] == '\n' || value[ i ] == '\r' || value[ i ] == ' ' || value[ i ] == '\t'; };
+    while ( i < length && space() ) i++;
+    while ( i < length && value[ i ] != '\n' ) i++; // the profile name
+    while ( i < length && space() ) i++;
+    unsigned __int64 count = 0;
+    bool digits = false;
+    for ( ; i < length && value[ i ] >= '0' && value[ i ] <= '9'; i++ )
+    {
+        count = count * 10 + ( value[ i ] - '0' );
+        digits = true;
+        if ( count > MaxMetadataScanBytes )
+            return false;
+    }
+    if ( !digits || 0 == count )
+        return false;
+    profile.reserve( (size_t) count );
+    int high = -1;
+    for ( ; i < length && profile.size() < count; i++ )
+    {
+        BYTE c = value[ i ];
+        int nibble;
+        if ( c >= '0' && c <= '9' ) nibble = c - '0';
+        else if ( c >= 'a' && c <= 'f' ) nibble = c - 'a' + 10;
+        else if ( c >= 'A' && c <= 'F' ) nibble = c - 'A' + 10;
+        else if ( space() ) continue;
+        else return false;
+        if ( high < 0 )
+            high = nibble;
+        else
+        {
+            profile.push_back( (BYTE) ( high * 16 + nibble ) );
+            high = -1;
+        }
+    }
+    return profile.size() == count;
+}
+
+void HandlePngRawProfile( const string & key, const BYTE * value, size_t length )
+{
+    vector<BYTE> profile;
+    if ( !DecodePngRawProfile( value, length, profile ) )
+    {
+        prf( "PNG %s text could not be decoded\n", key.c_str() );
+        return;
+    }
+    static const char xmpIdentifier[] = "http://ns.adobe.com/xap/1.0/"; // an APP1 payload, with its NUL
+    if ( 0 == _stricmp( key.c_str(), "Raw profile type xmp" ) )
+        PrintXMPData( (const char *) profile.data(), profile.size() );
+    else if ( profile.size() > sizeof xmpIdentifier && 0 == memcmp( profile.data(), xmpIdentifier, sizeof xmpIdentifier ) )
+        PrintXMPData( (const char *) profile.data() + sizeof xmpIdentifier, profile.size() - sizeof xmpIdentifier );
+    else
+    {
+        if ( profile.size() >= 6 && 0 == memcmp( profile.data(), "Exif\0\0", 6 ) )
+            profile.erase( profile.begin(), profile.begin() + 6 );
+        if ( profile.size() < 8 || ( memcmp( profile.data(), "II*\0", 4 ) && memcmp( profile.data(), "MM\0*", 4 ) ) )
+            prf( "PNG %s text doesn't hold EXIF or XMP\n", key.c_str() );
+        else if ( g_PngRawProfileExif.empty() )
+        {
+            g_PngRawProfileExif = std::move( profile );
+            g_PngRawProfileKey = key;
+        }
+    }
+}
+
 void HandlePngTextValue( const string & key, const BYTE * value, size_t length )
 {
     if ( key == "XML:com.adobe.xmp" )
     {
         PrintXMPData( (const char *) value, length );
+        return;
+    }
+    if ( 0 == _stricmp( key.c_str(), "Raw profile type exif" ) || 0 == _stricmp( key.c_str(), "Raw profile type APP1" ) ||
+         0 == _stricmp( key.c_str(), "Raw profile type xmp" ) )
+    {
+        HandlePngRawProfile( key, value, length );
         return;
     }
 #ifdef IMGENAI_ONLY
@@ -13345,6 +13521,8 @@ __int64 ParsePNG()
     __int64 offset = sizeof signature;
     __int64 fileLength = g_pStream->Length();
     __int64 exifOffset = 0;
+    g_PngRawProfileExif.clear();
+    g_PngRawProfileKey.clear();
     ULONGLONG idatSize = 0;
     DWORD idatSegments = 0;
     DWORD paletteEntries = 0;
@@ -17394,6 +17572,52 @@ void EnumerateWebP()
 void EnumerateIFD0( int depth, __int64 IFDOffset, __int64 headerBase,
                     bool littleEndian, WCHAR * pwcExt );
 
+bool ParseEmbeddedExifTiff( __int64 offset, ULONGLONG length, WCHAR * extension );
+
+// The EXIF reader works on file offsets, so EXIF decoded from a PNG text chunk is parsed from a
+// temporary copy that's deleted when closed. Offsets the reader keeps, such as a thumbnail's, would
+// refer to that copy, so they are restored afterward.
+void ParsePngRawProfileExif( WCHAR * extension )
+{
+    if ( g_PngRawProfileExif.empty() )
+        return;
+    const DWORD size = (DWORD) g_PngRawProfileExif.size();
+    WCHAR directory[ MAX_PATH + 1 ], path[ MAX_PATH + 1 ];
+    DWORD directoryLength = GetTempPath( _countof( directory ), directory );
+    if ( 0 == directoryLength || directoryLength > MAX_PATH || 0 == GetTempFileName( directory, L"idx", 0, path ) )
+    {
+        prf( "EXIF in PNG %s text could not be parsed: no temporary file\n", g_PngRawProfileKey.c_str() );
+        return;
+    }
+    HANDLE file = CreateFile( path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL );
+    if ( INVALID_HANDLE_VALUE == file )
+    {
+        DeleteFile( path );
+        prf( "EXIF in PNG %s text could not be parsed: no temporary file\n", g_PngRawProfileKey.c_str() );
+        return;
+    }
+    DWORD written = 0;
+    if ( WriteFile( file, g_PngRawProfileExif.data(), size, &written, NULL ) && written == size )
+    {
+        CStream * saved = g_pStream;
+        __int64 embeddedOffset = g_Embedded_Image_Offset, embeddedLength = g_Embedded_Image_Length;
+        {
+            CStream exif( file );
+            g_pStream = &exif;
+            prf( "PNG EXIF from %s text:\n", g_PngRawProfileKey.c_str() );
+            if ( !ParseEmbeddedExifTiff( 0, size, extension ) )
+                prf( "  invalid TIFF structure\n" );
+            g_pStream = saved;
+        }
+        g_Embedded_Image_Offset = embeddedOffset;
+        g_Embedded_Image_Length = embeddedLength;
+    }
+    else
+        prf( "EXIF in PNG %s text could not be parsed: the temporary file couldn't be written\n", g_PngRawProfileKey.c_str() );
+    CloseHandle( file );
+}
+
 bool ParseEmbeddedExifTiff( __int64 offset, ULONGLONG length, WCHAR * extension )
 {
     if ( length < 8 || length > (ULONGLONG) LLONG_MAX ||
@@ -18386,7 +18610,12 @@ void EnumerateImageData( WCHAR const * pwc )
 
         __int64 pngExifOffset = ParsePNG();
         if ( 0 == pngExifOffset )
+        {
+            ParsePngRawProfileExif( pwcExt );
             return;
+        }
+        if ( !g_PngRawProfileExif.empty() )
+            prf( "PNG %s text also holds EXIF; showing the eXIf chunk\n", g_PngRawProfileKey.c_str() );
         if ( pngExifOffset > ( __int64 ) MAXDWORD - 8 )
         {
             prf( "PNG Exif data is beyond the supported TIFF offset range\n" );
